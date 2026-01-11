@@ -102,7 +102,41 @@ e1000_transmit(char *buf, int len)
   // a pointer so that it can be freed after send completes.
   //
 
+  acquire(&e1000_lock);
   
+  // 第一步：获取E1000_TDT寄存器的值，这是下一个要发送的描述符的索引
+  uint32 tdt = regs[E1000_TDT];
+  
+  // 第二步：检查发送环是否溢出
+  // 如果E1000_TXD_STAT_DD标志位没有设置，说明网卡还没有完成对该描述符的发送
+  if((tx_ring[tdt].status & E1000_TXD_STAT_DD) == 0) {
+    // 发送环已满，返回错误
+    release(&e1000_lock);
+    return -1;
+  }
+  
+  // 第三步：如果该描述符之前有缓冲区，释放它
+  if(tx_bufs[tdt] != 0) {
+    kfree(tx_bufs[tdt]);
+    tx_bufs[tdt] = 0;
+  }
+  
+  // 第四步：填充描述符
+  // 设置数据包的物理地址
+  tx_ring[tdt].addr = (uint64)buf;
+  // 设置数据包的长度
+  tx_ring[tdt].length = len;
+  // 设置命令标志：EOP（End of Packet）和 RS（Report Status）
+  tx_ring[tdt].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  // 清除status字段，让网卡在发送完成后设置DD位
+  tx_ring[tdt].status = 0;
+  // 保存缓冲区指针，以便稍后释放
+  tx_bufs[tdt] = buf;
+  
+  // 第五步：更新发送环的尾指针（通知网卡有新的数据包要发送）
+  regs[E1000_TDT] = (tdt + 1) % TX_RING_SIZE;
+  
+  release(&e1000_lock);
   return 0;
 }
 
@@ -116,6 +150,43 @@ e1000_recv(void)
   // Create and deliver a buf for each packet (using net_rx()).
   //
 
+  // 循环处理所有已接收的数据包
+  // E1000可能一次中断接收了多个数据包
+  while(1) {
+    // 第一步：获取下一个待处理的接收描述符索引
+    // RDT指向的是最后一个已处理的描述符，所以下一个是 (RDT + 1) % RX_RING_SIZE
+    uint32 rdt = regs[E1000_RDT];
+    uint32 next_idx = (rdt + 1) % RX_RING_SIZE;
+    
+    // 第二步：检查该描述符是否有新的数据包
+    // 如果E1000_RXD_STAT_DD标志位没有设置，说明没有新数据包
+    if((rx_ring[next_idx].status & E1000_RXD_STAT_DD) == 0) {
+      // 没有更多的数据包需要处理
+      break;
+    }
+    
+    // 第三步：从描述符中提取数据包信息
+    // 更新缓冲区的长度为实际接收的数据长度
+    char *buf = rx_bufs[next_idx];
+    uint16 len = rx_ring[next_idx].length;
+    
+    // 第四步：将数据包传递给网络协议栈
+    net_rx(buf, len);
+    
+    // 第五步：分配新的缓冲区替换刚才使用的
+    char *new_buf = kalloc();
+    if(new_buf == 0) {
+      panic("e1000_recv: kalloc failed");
+    }
+    rx_bufs[next_idx] = new_buf;
+    rx_ring[next_idx].addr = (uint64)new_buf;
+    
+    // 清除描述符的状态位，准备接收新的数据包
+    rx_ring[next_idx].status = 0;
+    
+    // 第六步：更新E1000_RDT寄存器，通知网卡该描述符已被处理
+    regs[E1000_RDT] = next_idx;
+  }
 }
 
 void
